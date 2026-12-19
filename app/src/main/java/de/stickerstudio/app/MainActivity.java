@@ -26,7 +26,10 @@ public class MainActivity extends Activity {
     private byte[] pendingFile;
     private final java.util.concurrent.atomic.AtomicBoolean packRunning=new java.util.concurrent.atomic.AtomicBoolean(false);
     private String packToken;
-    private final ExecutorService aiWorker=Executors.newSingleThreadExecutor();
+    private final ScheduledExecutorService aiWorker=Executors.newSingleThreadScheduledExecutor();
+    private final NanoCaptions nano=new NanoCaptions();
+    private volatile boolean foreground=false,modelUiReady=false;
+    private final java.util.concurrent.atomic.AtomicBoolean refreshQueued=new java.util.concurrent.atomic.AtomicBoolean(false);
     private final java.util.concurrent.atomic.AtomicBoolean aiRunning=new java.util.concurrent.atomic.AtomicBoolean(false);
     @Override public void onCreate(Bundle b){super.onCreate(b);web=new WebView(this);setContentView(web);getWindow().setStatusBarColor(0xff14161b);getWindow().setNavigationBarColor(0xff14161b);
         WebViewAssetLoader loader=new WebViewAssetLoader.Builder().addPathHandler("/assets/",new WebViewAssetLoader.AssetsPathHandler(this)).build();
@@ -34,6 +37,7 @@ public class MainActivity extends Activity {
         web.setWebViewClient(new WebViewClient(){@Override public WebResourceResponse shouldInterceptRequest(WebView v,WebResourceRequest r){WebResourceResponse res=loader.shouldInterceptRequest(r.getUrl());return res!=null?res:new WebResourceResponse("text/plain","UTF-8",new ByteArrayInputStream(new byte[0]));}@Override public boolean shouldOverrideUrlLoading(WebView v,WebResourceRequest r){return !r.getUrl().toString().startsWith(ORIGIN);}});
         web.setWebChromeClient(new WebChromeClient(){@Override public boolean onShowFileChooser(WebView w,ValueCallback<Uri[]> cb,FileChooserParams p){if(chooser!=null)chooser.onReceiveValue(null);chooser=cb;Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE);try{startActivityForResult(i,11);return true;}catch(Exception e){chooser.onReceiveValue(null);chooser=null;return false;}}});
         web.addJavascriptInterface(new Bridge(),"StickerNative");web.loadUrl(ORIGIN+"index.html");
+        aiWorker.scheduleWithFixedDelay(()->{if(foreground&&modelUiReady&&!aiRunning.get())refreshModel(false);},5,10,TimeUnit.SECONDS);
     }
     private void js(String f,String...args){StringBuilder a=new StringBuilder("window.").append(f).append("(");for(int i=0;i<args.length;i++){if(i>0)a.append(',');a.append(JSONObject.quote(args[i]));}a.append(")");runOnUiThread(()->{if(!isFinishing()&&web!=null)web.evaluateJavascript(a.toString(),null);});}
     private void msg(String text){js("nativeMessage",text);}
@@ -54,11 +58,27 @@ public class MainActivity extends Activity {
         if(!"awaiting".equals(state))packRunning.set(false);
         js("nativePackResult",token,state,message);
     }
+    private void modelStatus(String state,String message){js("nativeModelStatus",state,message);}
+    private void refreshModel(boolean retry){
+        try{nano.prepare(retry,this::modelStatus);}
+        catch(InterruptedException e){Thread.currentThread().interrupt();}
+        catch(Exception e){modelStatus("error",diagnostic("AICore Modellstatus / Download",e));}
+    }
+    private void requestRefresh(boolean retry){
+        if(!refreshQueued.compareAndSet(false,true))return;
+        try{aiWorker.execute(()->{try{if(foreground&&!aiRunning.get())refreshModel(retry);}finally{refreshQueued.set(false);}});}
+        catch(RejectedExecutionException e){refreshQueued.set(false);}
+    }
+    @Override protected void onResume(){super.onResume();foreground=true;if(modelUiReady)requestRefresh(false);}
+    @Override protected void onPause(){foreground=false;super.onPause();}
     public class Bridge {
+        @JavascriptInterface public void modelReady(){modelUiReady=true;requestRefresh(false);}
+        @JavascriptInterface public void refreshNano(){requestRefresh(true);}
+
         @JavascriptInterface public void generateCaptions(String data,String tone,String token){
             if(!aiRunning.compareAndSet(false,true)){js("nativeAiError",token,"Eine KI-Anfrage läuft bereits.");return;}
             try{aiWorker.execute(()->{
-                try{NanoCaptions.generate(data,tone,(text)->js("nativeAiStatus",token,text),(text)->js("nativeAiDone",token,text));}
+                try{if(!foreground||!nano.generate(data,tone,(text)->js("nativeAiStatus",token,text),(text)->js("nativeAiDone",token,text),MainActivity.this::modelStatus))js("nativeAiDeferred",token,"Modell noch nicht einsatzbereit. Status wird automatisch geprüft.");}
                 catch(InterruptedException e){Thread.currentThread().interrupt();js("nativeAiError",token,"Anfrage abgebrochen.");}
                 catch(Exception e){js("nativeAiError",token,diagnostic("Gemini Nano",e));}
                 finally{aiRunning.set(false);}
@@ -87,5 +107,5 @@ public class MainActivity extends Activity {
         @JavascriptInterface public void download(String data,String name){runOnUiThread(()->{if(pendingFile!=null){msg("Ein Export läuft bereits.");return;}try{pendingFile=decode(data);Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/webp").putExtra(Intent.EXTRA_TITLE,name);startActivityForResult(i,12);}catch(Exception e){pendingFile=null;msg("Export nicht möglich.");}});}
     }
     @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==11&&chooser!=null){chooser.onReceiveValue(result==RESULT_OK&&data!=null&&data.getData()!=null?new Uri[]{data.getData()}:null);chooser=null;}else if(request==12){byte[] b=pendingFile;pendingFile=null;if(result==RESULT_OK&&data!=null&&b!=null){try(OutputStream o=getContentResolver().openOutputStream(data.getData())){if(o==null)throw new IOException();o.write(b);msg("Sticker exportiert.");}catch(Exception e){msg("Speichern fehlgeschlagen.");}}}else if(request==13){String token=packToken;packToken=null;if(token==null){packRunning.set(false);return;}String error=data==null?null:data.getStringExtra("validation_error");if(error!=null&&!error.isEmpty())packResult(token,"error","WhatsApp: "+error);else if(result==RESULT_OK)packResult(token,"confirmed","WhatsApp hat den Paketimport bestätigt.");else packResult(token,"cancelled","WhatsApp-Import nicht bestätigt (Ergebnis "+result+").");}}
-    @Override protected void onDestroy(){if(segmenter!=null)segmenter.close();worker.shutdown();aiWorker.shutdownNow();if(chooser!=null)chooser.onReceiveValue(null);if(web!=null){web.removeJavascriptInterface("StickerNative");web.destroy();web=null;}super.onDestroy();}
+    @Override protected void onDestroy(){if(segmenter!=null)segmenter.close();worker.shutdown();foreground=false;try{aiWorker.execute(nano::close);}catch(RejectedExecutionException ignored){}aiWorker.shutdown();if(chooser!=null)chooser.onReceiveValue(null);if(web!=null){web.removeJavascriptInterface("StickerNative");web.destroy();web=null;}super.onDestroy();}
 }
