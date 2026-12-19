@@ -24,6 +24,8 @@ public class MainActivity extends Activity {
     private SubjectSegmenter segmenter;
     private final ExecutorService worker=Executors.newSingleThreadExecutor();
     private byte[] pendingFile;
+    private final java.util.concurrent.atomic.AtomicBoolean packRunning=new java.util.concurrent.atomic.AtomicBoolean(false);
+    private String packToken;
     private final ExecutorService aiWorker=Executors.newSingleThreadExecutor();
     private final java.util.concurrent.atomic.AtomicBoolean aiRunning=new java.util.concurrent.atomic.AtomicBoolean(false);
     @Override public void onCreate(Bundle b){super.onCreate(b);web=new WebView(this);setContentView(web);getWindow().setStatusBarColor(0xff14161b);getWindow().setNavigationBarColor(0xff14161b);
@@ -36,20 +38,54 @@ public class MainActivity extends Activity {
     private void js(String f,String...args){StringBuilder a=new StringBuilder("window.").append(f).append("(");for(int i=0;i<args.length;i++){if(i>0)a.append(',');a.append(JSONObject.quote(args[i]));}a.append(")");runOnUiThread(()->{if(!isFinishing()&&web!=null)web.evaluateJavascript(a.toString(),null);});}
     private void msg(String text){js("nativeMessage",text);}
     private static byte[] decode(String url){return Base64.decode(url.substring(url.indexOf(',')+1),Base64.DEFAULT);}
+    private static String diagnostic(String stage, Throwable error){
+        android.util.Log.w("Stickerwerk",stage,error);
+        StringBuilder text=new StringBuilder(stage);
+        for(Throwable e=error;e!=null;){
+            text.append(" · ").append(e.getClass().getSimpleName());
+            if(e instanceof com.google.mlkit.common.MlKitException)text.append(" (ML Kit Code ").append(((com.google.mlkit.common.MlKitException)e).getErrorCode()).append(")");
+            if(e instanceof com.google.android.gms.common.api.ApiException)text.append(" (Play-Dienste Code ").append(((com.google.android.gms.common.api.ApiException)e).getStatusCode()).append(")");
+            if(e.getMessage()!=null&&!e.getMessage().isEmpty())text.append(": ").append(e.getMessage());
+            Throwable next=e.getCause();if(next==e)break;e=next;
+        }
+        return text.toString();
+    }
+    private void packResult(String token,String state,String message){
+        if(!"awaiting".equals(state))packRunning.set(false);
+        js("nativePackResult",token,state,message);
+    }
     public class Bridge {
         @JavascriptInterface public void generateCaptions(String data,String tone,String token){
             if(!aiRunning.compareAndSet(false,true)){js("nativeAiError",token,"Eine KI-Anfrage läuft bereits.");return;}
             try{aiWorker.execute(()->{
                 try{NanoCaptions.generate(data,tone,(text)->js("nativeAiStatus",token,text),(text)->js("nativeAiDone",token,text));}
                 catch(InterruptedException e){Thread.currentThread().interrupt();js("nativeAiError",token,"Anfrage abgebrochen.");}
-                catch(Exception e){android.util.Log.w("StickerwerkAI","Caption generation failed",e);js("nativeAiError",token,"KI derzeit nicht verfügbar: "+(e instanceof IOException?e.getMessage():"AICore prüfen oder später erneut versuchen."));}
+                catch(Exception e){js("nativeAiError",token,diagnostic("Gemini Nano",e));}
                 finally{aiRunning.set(false);}
             });}catch(RejectedExecutionException e){aiRunning.set(false);js("nativeAiError",token,"KI nicht verfügbar.");}
         }
-        @JavascriptInterface public void segment(String data,String token){worker.execute(()->{try{byte[] bytes=decode(data);Bitmap bitmap=BitmapFactory.decodeByteArray(bytes,0,bytes.length);if(bitmap==null)throw new IOException("Bild ungültig");if(segmenter==null)segmenter=SubjectSegmentation.getClient(new SubjectSegmenterOptions.Builder().enableForegroundConfidenceMask().build());segmenter.process(InputImage.fromBitmap(bitmap,0)).addOnSuccessListener(worker,result->{try{FloatBuffer f=result.getForegroundConfidenceMask();if(f==null)throw new IOException("Keine Maske");int w=bitmap.getWidth(),h=bitmap.getHeight();f.rewind();int[] pix=new int[w*h];for(int i=0;i<pix.length;i++){int a=Math.round(255*Math.max(0,Math.min(1,f.get())));pix[i]=(a<<24)|0x00ffffff;}Bitmap mask=Bitmap.createBitmap(pix,w,h,Bitmap.Config.ARGB_8888);ByteArrayOutputStream out=new ByteArrayOutputStream();mask.compress(Bitmap.CompressFormat.PNG,100,out);js("nativeSegmentDone",token,"data:image/png;base64,"+Base64.encodeToString(out.toByteArray(),Base64.NO_WRAP));mask.recycle();}catch(Exception e){js("nativeSegmentError",token,e.toString());}finally{bitmap.recycle();}}).addOnFailureListener(worker,e->{bitmap.recycle();js("nativeSegmentError",token,"Modell noch nicht verfügbar oder Erkennung fehlgeschlagen. Prüfe Play-Dienste und versuche es erneut.");});}catch(Exception e){js("nativeSegmentError",token,e.toString());}});}
-        @JavascriptInterface public void exportPack(String json){worker.execute(()->{try{JSONObject p=PackProvider.savePack(MainActivity.this,new JSONObject(json));runOnUiThread(()->{try{Intent i=new Intent("com.whatsapp.intent.action.ENABLE_STICKER_PACK");i.putExtra("sticker_pack_id",p.optString("id"));i.putExtra("sticker_pack_authority",getPackageName()+".stickers");i.putExtra("sticker_pack_name",p.optString("name"));startActivityForResult(i,13);}catch(ActivityNotFoundException e){msg("WhatsApp ist nicht installiert oder unterstützt den Paketimport nicht.");}});}catch(Exception e){msg("Paket konnte nicht erstellt werden: "+e.getMessage());}});}
+        @JavascriptInterface public void segment(String data,String token){worker.execute(()->{try{byte[] bytes=decode(data);Bitmap bitmap=BitmapFactory.decodeByteArray(bytes,0,bytes.length);if(bitmap==null)throw new IOException("Bild ungültig");if(segmenter==null)segmenter=SubjectSegmentation.getClient(new SubjectSegmenterOptions.Builder().enableForegroundConfidenceMask().build());segmenter.process(InputImage.fromBitmap(bitmap,0)).addOnSuccessListener(worker,result->{try{FloatBuffer f=result.getForegroundConfidenceMask();if(f==null)throw new IOException("Keine Vordergrundmaske erhalten");int w=bitmap.getWidth(),h=bitmap.getHeight();f.rewind();if(f.remaining()!=w*h)throw new IOException("Maskengröße: "+f.remaining()+" statt "+(w*h)+" Werte");int[] pix=new int[w*h];for(int i=0;i<pix.length;i++){int a=Math.round(255*Math.max(0,Math.min(1,f.get())));pix[i]=(a<<24)|0x00ffffff;}Bitmap mask=Bitmap.createBitmap(pix,w,h,Bitmap.Config.ARGB_8888);ByteArrayOutputStream out=new ByteArrayOutputStream();mask.compress(Bitmap.CompressFormat.PNG,100,out);js("nativeSegmentDone",token,"data:image/png;base64,"+Base64.encodeToString(out.toByteArray(),Base64.NO_WRAP));mask.recycle();}catch(Exception e){js("nativeSegmentError",token,diagnostic("Maskenverarbeitung",e));}finally{bitmap.recycle();}}).addOnFailureListener(worker,e->{bitmap.recycle();js("nativeSegmentError",token,diagnostic("ML Kit Motiverkennung",e));});}catch(Exception e){js("nativeSegmentError",token,diagnostic("Bildvorbereitung / Modellinitialisierung",e));}});}
+        @JavascriptInterface public void exportPack(String json,String token){
+            if(!packRunning.compareAndSet(false,true)){js("nativePackResult",token,"error","Ein WhatsApp-Import läuft bereits.");return;}
+            try{worker.execute(()->{
+                try{
+                    JSONObject p=PackProvider.savePack(MainActivity.this,new JSONObject(json));
+                    runOnUiThread(()->{
+                        try{
+                            Intent i=new Intent("com.whatsapp.intent.action.ENABLE_STICKER_PACK");
+                            i.putExtra("sticker_pack_id",p.optString("id"));
+                            i.putExtra("sticker_pack_authority",getPackageName()+".stickers");
+                            i.putExtra("sticker_pack_name",p.optString("name"));
+                            packToken=token;
+                            startActivityForResult(i,13);
+                            packResult(token,"awaiting","Bitte den Import in WhatsApp bestätigen.");
+                        }catch(Exception e){packToken=null;packResult(token,"error",diagnostic("WhatsApp öffnen",e));}
+                    });
+                }catch(Exception e){packResult(token,"error",diagnostic("Sticker-Paket vorbereiten",e));}
+            });}catch(RejectedExecutionException e){packResult(token,"error",diagnostic("Import starten",e));}
+        }
         @JavascriptInterface public void download(String data,String name){runOnUiThread(()->{if(pendingFile!=null){msg("Ein Export läuft bereits.");return;}try{pendingFile=decode(data);Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/webp").putExtra(Intent.EXTRA_TITLE,name);startActivityForResult(i,12);}catch(Exception e){pendingFile=null;msg("Export nicht möglich.");}});}
     }
-    @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==11&&chooser!=null){chooser.onReceiveValue(result==RESULT_OK&&data!=null&&data.getData()!=null?new Uri[]{data.getData()}:null);chooser=null;}else if(request==12){byte[] b=pendingFile;pendingFile=null;if(result==RESULT_OK&&data!=null&&b!=null){try(OutputStream o=getContentResolver().openOutputStream(data.getData())){if(o==null)throw new IOException();o.write(b);msg("Sticker exportiert.");}catch(Exception e){msg("Speichern fehlgeschlagen.");}}}else if(request==13){if(result==RESULT_OK)msg("WhatsApp hat den Paketimport bestätigt.");else if(data!=null&&data.getStringExtra("validation_error")!=null)msg(data.getStringExtra("validation_error"));else msg("WhatsApp-Import nicht bestätigt.");}}
+    @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==11&&chooser!=null){chooser.onReceiveValue(result==RESULT_OK&&data!=null&&data.getData()!=null?new Uri[]{data.getData()}:null);chooser=null;}else if(request==12){byte[] b=pendingFile;pendingFile=null;if(result==RESULT_OK&&data!=null&&b!=null){try(OutputStream o=getContentResolver().openOutputStream(data.getData())){if(o==null)throw new IOException();o.write(b);msg("Sticker exportiert.");}catch(Exception e){msg("Speichern fehlgeschlagen.");}}}else if(request==13){String token=packToken;packToken=null;if(token==null){packRunning.set(false);return;}String error=data==null?null:data.getStringExtra("validation_error");if(error!=null&&!error.isEmpty())packResult(token,"error","WhatsApp: "+error);else if(result==RESULT_OK)packResult(token,"confirmed","WhatsApp hat den Paketimport bestätigt.");else packResult(token,"cancelled","WhatsApp-Import nicht bestätigt (Ergebnis "+result+").");}}
     @Override protected void onDestroy(){if(segmenter!=null)segmenter.close();worker.shutdown();aiWorker.shutdownNow();if(chooser!=null)chooser.onReceiveValue(null);if(web!=null){web.removeJavascriptInterface("StickerNative");web.destroy();web=null;}super.onDestroy();}
 }
