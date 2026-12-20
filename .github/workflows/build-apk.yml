@@ -39,16 +39,30 @@ jobs:
           bundle = os.environ.get("KLEBENSKRISE_SIGNING_BUNDLE", "")
           if not bundle:
               raise SystemExit("Missing repository Actions secret KLEBENSKRISE_SIGNING_BUNDLE. No APK will be published with an ephemeral key.")
+          bundle = bundle.strip().lstrip("\ufeff").strip()
+          if bundle.startswith("```") and bundle.endswith("```"):
+              bundle = bundle.partition("\n")[2][:-3].strip()
           try:
               credentials = json.loads(bundle)
-              password = credentials["password"]
-              key = base64.b64decode(credentials["keystore_base64"], validate=True)
-              if not isinstance(password, str) or not password or not key:
-                  raise ValueError()
-          except Exception:
-              raise SystemExit("Invalid signing bundle. Use the complete private JSON bundle.")
+              if isinstance(credentials, str):
+                  credentials = json.loads(credentials)
+          except (ValueError, TypeError):
+              raise SystemExit("Signing secret is not valid JSON. Copy the full TXT contents, not its filename or download link.") from None
+          if not isinstance(credentials, dict) or not all(k in credentials for k in ("password", "keystore_base64")):
+              raise SystemExit("Signing JSON is missing required fields: password and keystore_base64.")
+          password = credentials["password"]
+          encoded = credentials["keystore_base64"]
+          if not isinstance(password, str) or not password or not isinstance(encoded, str):
+              raise SystemExit("Signing JSON fields must be nonempty strings.")
+          encoded = "".join(encoded.split())
+          try:
+              key = base64.b64decode(encoded, validate=True)
+          except (ValueError, TypeError):
+              raise SystemExit("Keystore Base64 is invalid or incomplete. Copy the complete signing file.") from None
+          if not key:
+              raise SystemExit("Keystore data is empty.")
           print("::add-mask::" + password, flush=True)
-          print("::add-mask::" + credentials["keystore_base64"], flush=True)
+          print("::add-mask::" + encoded, flush=True)
           sdk = pathlib.Path(os.environ["ANDROID_HOME"]) / "build-tools/34.0.0"
           apk = pathlib.Path("app/build/outputs/apk/release/app-release-unsigned.apk")
           output = pathlib.Path("Klebenskrise.apk")
