@@ -1,7 +1,20 @@
-# Automatischer APK-Build
+# Klebenskrise: permanenter APK-Build
 
-1. Entpackten Projektinhalt einschließlich `.github/` in ein privates GitHub-Repository mit Branch `main` hochladen.
-2. In GitHub unter Actions → Build Stickerwerk APK → Run workflow starten (bei Push auf main auch automatisch).
-3. Nach erfolgreichem Build unter Artifacts → Stickerwerk-APK herunterladen, entpacken und Stickerwerk.apk auf Android öffnen.
+## Einmalige Einrichtung
 
-Der Workflow kompiliert eine debug-signierte Test-APK mit JDK 17, Gradle 8.9 und Android SDK 35. Ein erstmaliger Build ist noch nicht verifiziert. Die Debug-Signatur wird auf frischen Runnern neu erzeugt; für installierbare Updates ohne Deinstallation ist ein dauerhaftes Signing-Key-Setup erforderlich.
+1. GitHub-Repository öffnen: Settings → Secrets and variables → Actions → New repository secret.
+2. Name: `KLEBENSKRISE_SIGNING_BUNDLE`. Value: vollständiger privater JSON-Bundle-Inhalt mit `keystore_base64` und `password`.
+3. Den Bundle privat und sicher offline sichern. Niemals committen, in Logs ausgeben oder als Actions-Artefakt hochladen.
+4. Actions → Build Klebenskrise APK → Run workflow (oder fehlgeschlagenen Lauf erneut starten).
+
+Der Workflow baut eine unsigned Release-APK, richtet sie aus, signiert sie mit dem festen PKCS12-Schlüssel (Alias `klebenskrise`) und prüft das öffentliche Zertifikat vor dem Artefakt-Upload. Ohne Secret wird keine APK veröffentlicht. Der Workflow ist auf Push zu main oder manuellen Start beschränkt.
+
+Öffentlicher Zertifikat-Fingerprint (SHA-256):
+`b62514c9739cffd028ff7f920573da9efa809f2560eda73ab14679ccfee1f0d6`
+
+## Installation und Updates
+
+- Artifacts → Klebenskrise-APK → ZIP entpacken → Klebenskrise.apk installieren.
+- Einmalig von der alten Debug-Signatur migrieren: Sammlungen sichern, alte App deinstallieren, Release installieren, Sammlungen wiederherstellen.
+- Künftige Releases behalten Paket-ID und Zertifikat; versionCode muss steigen. Kein erneutes Deinstallieren für reguläre Updates.
+- Bei Schlüsselverlust sind reguläre Updates nicht mehr möglich. Schlüssel sicher aufbewahren.

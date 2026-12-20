@@ -1,4 +1,4 @@
-name: Build Stickerwerk APK
+name: Build Klebenskrise APK
 on:
   workflow_dispatch:
   push:
@@ -27,14 +27,49 @@ jobs:
         run: |
           python3 -c "from pathlib import Path; s=Path('app/src/main/assets/index.html').read_text(); Path('/tmp/sticker-editor.js').write_text(s.split('<script>',1)[1].split('</script>',1)[0])"
           node --check /tmp/sticker-editor.js
-      - name: Compile signed debug APK
-        run: gradle --no-daemon :app:assembleDebug
-      - name: Verify APK signature
-        run: '"$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose app/build/outputs/apk/debug/app-debug.apk'
-      - name: Name APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk Stickerwerk.apk
+      - name: Compile unsigned release APK
+        run: gradle --no-daemon :app:assembleRelease
+      - name: Sign release with permanent key and verify certificate
+        env:
+          KLEBENSKRISE_SIGNING_BUNDLE: ${{ secrets.KLEBENSKRISE_SIGNING_BUNDLE }}
+          EXPECTED_CERT_SHA256: b62514c9739cffd028ff7f920573da9efa809f2560eda73ab14679ccfee1f0d6
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, pathlib, re, subprocess, tempfile
+          bundle = os.environ.get("KLEBENSKRISE_SIGNING_BUNDLE", "")
+          if not bundle:
+              raise SystemExit("Missing repository Actions secret KLEBENSKRISE_SIGNING_BUNDLE. No APK will be published with an ephemeral key.")
+          try:
+              credentials = json.loads(bundle)
+              password = credentials["password"]
+              key = base64.b64decode(credentials["keystore_base64"], validate=True)
+              if not isinstance(password, str) or not password or not key:
+                  raise ValueError()
+          except Exception:
+              raise SystemExit("Invalid signing bundle. Use the complete private JSON bundle.")
+          print("::add-mask::" + password, flush=True)
+          print("::add-mask::" + credentials["keystore_base64"], flush=True)
+          sdk = pathlib.Path(os.environ["ANDROID_HOME"]) / "build-tools/34.0.0"
+          apk = pathlib.Path("app/build/outputs/apk/release/app-release-unsigned.apk")
+          output = pathlib.Path("Klebenskrise.apk")
+          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as folder:
+              ks = pathlib.Path(folder) / "signing.p12"
+              ks.write_bytes(key)
+              ks.chmod(0o600)
+              aligned = pathlib.Path(folder) / "aligned.apk"
+              env = dict(os.environ, KLEBEN_KEY_PASSWORD=password)
+              env.pop("KLEBENSKRISE_SIGNING_BUNDLE", None)
+              subprocess.run([str(sdk / "zipalign"), "-f", "-p", "4", str(apk), str(aligned)], check=True)
+              subprocess.run([str(sdk / "apksigner"), "sign", "--ks", str(ks), "--ks-type", "PKCS12", "--ks-key-alias", "klebenskrise", "--ks-pass", "env:KLEBEN_KEY_PASSWORD", "--key-pass", "env:KLEBEN_KEY_PASSWORD", "--out", str(output), str(aligned)], env=env, check=True)
+          result = subprocess.run([str(sdk / "apksigner"), "verify", "--verbose", "--print-certs", str(output)], text=True, capture_output=True, check=True)
+          print(result.stdout)
+          digests = re.findall(r"^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-fA-F]+)", result.stdout, re.M)
+          if [d.lower() for d in digests] != [os.environ["EXPECTED_CERT_SHA256"]]:
+              output.unlink(missing_ok=True)
+              raise SystemExit("Signing certificate differs from the permanent Klebenskrise certificate.")
+          PY
       - uses: actions/upload-artifact@v4
         with:
-          name: Stickerwerk-APK
-          path: Stickerwerk.apk
+          name: Klebenskrise-APK
+          path: Klebenskrise.apk
           if-no-files-found: error

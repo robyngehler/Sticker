@@ -127,7 +127,7 @@ final class NanoCaptions {
         Bitmap bitmap=BitmapFactory.decodeByteArray(bytes,0,bytes.length);
         if(bitmap==null) throw new IOException("Bild konnte nicht geöffnet werden.");
         try {
-            status.accept("Der Gruppenchat wird vorbereitet …");
+            status.accept("Betreutes Lästerdenken läuft …");
             String prompt=
                 "Du bist der trockenste Meme-Schreiber eines deutschen Freundesgruppenchats. Keine Assistentenstimme. "+
                 "Betrachte das Foto und suche eine konkrete sichtbare Mimik, Körperhaltung, Handlung, Kleidung oder Requisite als Aufhänger. "+
