@@ -42,12 +42,20 @@ jobs:
           bundle = bundle.strip().lstrip("\ufeff").strip()
           if bundle.startswith("```") and bundle.endswith("```"):
               bundle = bundle.partition("\n")[2][:-3].strip()
+          # Also accept the exact secret name followed by a colon or equals sign.
+          bundle = re.sub(r'^\s*["\']?KLEBENSKRISE_SIGNING_BUNDLE["\']?\s*[:=]\s*', '', bundle, count=1)
           try:
               credentials = json.loads(bundle)
               if isinstance(credentials, str):
                   credentials = json.loads(credentials)
+              if isinstance(credentials, dict) and "KLEBENSKRISE_SIGNING_BUNDLE" in credentials:
+                  credentials = credentials["KLEBENSKRISE_SIGNING_BUNDLE"]
+                  if isinstance(credentials, str):
+                      credentials = json.loads(credentials)
+          except json.JSONDecodeError as exc:
+              raise SystemExit(f"Signing secret is not valid JSON (line {exc.lineno}, column {exc.colno}; {len(bundle)} characters). Value must contain the complete JSON object, including both braces.") from None
           except (ValueError, TypeError):
-              raise SystemExit("Signing secret is not valid JSON. Copy the full TXT contents, not its filename or download link.") from None
+              raise SystemExit("Signing secret could not be decoded.") from None
           if not isinstance(credentials, dict) or not all(k in credentials for k in ("password", "keystore_base64")):
               raise SystemExit("Signing JSON is missing required fields: password and keystore_base64.")
           password = credentials["password"]
