@@ -24,6 +24,8 @@ public class MainActivity extends Activity {
     private SubjectSegmenter segmenter;
     private final ExecutorService worker=Executors.newSingleThreadExecutor();
     private byte[] pendingFile;
+    private String pendingMime="image/webp";
+    private final Object libraryLock=new Object();
     private final java.util.concurrent.atomic.AtomicBoolean packRunning=new java.util.concurrent.atomic.AtomicBoolean(false);
     private String packToken;
     private final ScheduledExecutorService aiWorker=Executors.newSingleThreadScheduledExecutor();
@@ -35,7 +37,7 @@ public class MainActivity extends Activity {
         WebViewAssetLoader loader=new WebViewAssetLoader.Builder().addPathHandler("/assets/",new WebViewAssetLoader.AssetsPathHandler(this)).build();
         WebSettings s=web.getSettings();s.setJavaScriptEnabled(true);s.setDomStorageEnabled(true);s.setAllowFileAccess(false);s.setAllowContentAccess(true);s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         web.setWebViewClient(new WebViewClient(){@Override public WebResourceResponse shouldInterceptRequest(WebView v,WebResourceRequest r){WebResourceResponse res=loader.shouldInterceptRequest(r.getUrl());return res!=null?res:new WebResourceResponse("text/plain","UTF-8",new ByteArrayInputStream(new byte[0]));}@Override public boolean shouldOverrideUrlLoading(WebView v,WebResourceRequest r){return !r.getUrl().toString().startsWith(ORIGIN);}});
-        web.setWebChromeClient(new WebChromeClient(){@Override public boolean onShowFileChooser(WebView w,ValueCallback<Uri[]> cb,FileChooserParams p){if(chooser!=null)chooser.onReceiveValue(null);chooser=cb;Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE);try{startActivityForResult(i,11);return true;}catch(Exception e){chooser.onReceiveValue(null);chooser=null;return false;}}});
+        web.setWebChromeClient(new WebChromeClient(){@Override public boolean onShowFileChooser(WebView w,ValueCallback<Uri[]> cb,FileChooserParams p){if(chooser!=null)chooser.onReceiveValue(null);chooser=cb;boolean json=false;for(String type:p.getAcceptTypes())if(type!=null&&(type.contains("json")||type.equals(".json")))json=true;Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT).setType(json?"application/json":"image/*").addCategory(Intent.CATEGORY_OPENABLE);try{startActivityForResult(i,11);return true;}catch(Exception e){chooser.onReceiveValue(null);chooser=null;return false;}}});
         web.addJavascriptInterface(new Bridge(),"StickerNative");web.loadUrl(ORIGIN+"index.html");
         aiWorker.scheduleWithFixedDelay(()->{if(foreground&&modelUiReady&&!aiRunning.get())refreshModel(false);},5,10,TimeUnit.SECONDS);
     }
@@ -71,7 +73,30 @@ public class MainActivity extends Activity {
     }
     @Override protected void onResume(){super.onResume();foreground=true;if(modelUiReady)requestRefresh(false);}
     @Override protected void onPause(){foreground=false;super.onPause();}
+    private android.util.AtomicFile libraryFile(){return new android.util.AtomicFile(new File(getFilesDir(),"sticker-library.json"));}
     public class Bridge {
+        @JavascriptInterface public String readLibrary(){
+            synchronized(libraryLock){try{
+                android.util.AtomicFile f=libraryFile();
+                if(!f.getBaseFile().exists()&&!new File(f.getBaseFile().getPath()+".bak").exists())return "{\"state\":\"missing\"}";
+                return new JSONObject().put("state","ok").put("data",new String(f.readFully(),java.nio.charset.StandardCharsets.UTF_8)).toString();
+            }catch(Exception e){android.util.Log.e("Stickerwerk","Library read",e);return "{\"state\":\"error\"}";}}
+        }
+        @JavascriptInterface public boolean writeLibrary(String data){
+            synchronized(libraryLock){android.util.AtomicFile f=libraryFile();FileOutputStream stream=null;try{
+                byte[] bytes=data.getBytes(java.nio.charset.StandardCharsets.UTF_8);if(bytes.length>64*1024*1024)throw new IOException("Library too large");
+                new JSONArray(data);
+                stream=f.startWrite();stream.write(bytes);f.finishWrite(stream);return true;
+            }catch(Exception e){if(stream!=null)f.failWrite(stream);android.util.Log.e("Stickerwerk","Library write",e);return false;}}
+        }
+        @JavascriptInterface public void backupLibrary(String data){
+            runOnUiThread(()->{if(pendingFile!=null){msg("Ein Export läuft bereits.");return;}
+                try{pendingFile=data.getBytes(java.nio.charset.StandardCharsets.UTF_8);pendingMime="application/json";
+                    Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(pendingMime).putExtra(Intent.EXTRA_TITLE,"Stickerwerk-Sicherung.json");startActivityForResult(i,12);
+                }catch(Exception e){pendingFile=null;msg("Sicherung konnte nicht geöffnet werden.");}
+            });
+        }
+
         @JavascriptInterface public void modelReady(){modelUiReady=true;requestRefresh(false);}
         @JavascriptInterface public void refreshNano(){requestRefresh(true);}
 
@@ -104,8 +129,8 @@ public class MainActivity extends Activity {
                 }catch(Exception e){packResult(token,"error",diagnostic("Sticker-Paket vorbereiten",e));}
             });}catch(RejectedExecutionException e){packResult(token,"error",diagnostic("Import starten",e));}
         }
-        @JavascriptInterface public void download(String data,String name){runOnUiThread(()->{if(pendingFile!=null){msg("Ein Export läuft bereits.");return;}try{pendingFile=decode(data);Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/webp").putExtra(Intent.EXTRA_TITLE,name);startActivityForResult(i,12);}catch(Exception e){pendingFile=null;msg("Export nicht möglich.");}});}
+        @JavascriptInterface public void download(String data,String name){runOnUiThread(()->{if(pendingFile!=null){msg("Ein Export läuft bereits.");return;}try{pendingFile=decode(data);pendingMime="image/webp";Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/webp").putExtra(Intent.EXTRA_TITLE,name);startActivityForResult(i,12);}catch(Exception e){pendingFile=null;msg("Export nicht möglich.");}});}
     }
-    @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==11&&chooser!=null){chooser.onReceiveValue(result==RESULT_OK&&data!=null&&data.getData()!=null?new Uri[]{data.getData()}:null);chooser=null;}else if(request==12){byte[] b=pendingFile;pendingFile=null;if(result==RESULT_OK&&data!=null&&b!=null){try(OutputStream o=getContentResolver().openOutputStream(data.getData())){if(o==null)throw new IOException();o.write(b);msg("Sticker exportiert.");}catch(Exception e){msg("Speichern fehlgeschlagen.");}}}else if(request==13){String token=packToken;packToken=null;if(token==null){packRunning.set(false);return;}String error=data==null?null:data.getStringExtra("validation_error");if(error!=null&&!error.isEmpty())packResult(token,"error","WhatsApp: "+error);else if(result==RESULT_OK)packResult(token,"confirmed","WhatsApp hat den Paketimport bestätigt.");else packResult(token,"cancelled","WhatsApp-Import nicht bestätigt (Ergebnis "+result+").");}}
+    @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==11&&chooser!=null){chooser.onReceiveValue(result==RESULT_OK&&data!=null&&data.getData()!=null?new Uri[]{data.getData()}:null);chooser=null;}else if(request==12){byte[] b=pendingFile;pendingFile=null;if(result==RESULT_OK&&data!=null&&b!=null){try(OutputStream o=getContentResolver().openOutputStream(data.getData())){if(o==null)throw new IOException();o.write(b);msg("application/json".equals(pendingMime)?"Sammlungen gesichert.":"Sticker exportiert.");}catch(Exception e){msg("Speichern fehlgeschlagen.");}}}else if(request==13){String token=packToken;packToken=null;if(token==null){packRunning.set(false);return;}String error=data==null?null:data.getStringExtra("validation_error");if(error!=null&&!error.isEmpty())packResult(token,"error","WhatsApp: "+error);else if(result==RESULT_OK)packResult(token,"confirmed","WhatsApp hat den Paketimport bestätigt.");else packResult(token,"cancelled","WhatsApp-Import nicht bestätigt (Ergebnis "+result+").");}}
     @Override protected void onDestroy(){if(segmenter!=null)segmenter.close();worker.shutdown();foreground=false;try{aiWorker.execute(nano::close);}catch(RejectedExecutionException ignored){}aiWorker.shutdown();if(chooser!=null)chooser.onReceiveValue(null);if(web!=null){web.removeJavascriptInterface("StickerNative");web.destroy();web=null;}super.onDestroy();}
 }

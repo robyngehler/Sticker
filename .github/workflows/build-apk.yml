@@ -23,6 +23,10 @@ jobs:
           packages: 'platform-tools'
       - name: Install Android SDK packages
         run: sdkmanager 'platforms;android-35' 'build-tools;34.0.0'
+      - name: Check editor JavaScript
+        run: |
+          python3 -c "from pathlib import Path; s=Path('app/src/main/assets/index.html').read_text(); Path('/tmp/sticker-editor.js').write_text(s.split('<script>',1)[1].split('</script>',1)[0])"
+          node --check /tmp/sticker-editor.js
       - name: Compile signed debug APK
         run: gradle --no-daemon :app:assembleDebug
       - name: Verify APK signature
