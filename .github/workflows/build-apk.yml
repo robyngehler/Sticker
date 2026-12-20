@@ -44,6 +44,10 @@ jobs:
               bundle = bundle.partition("\n")[2][:-3].strip()
           # Also accept the exact secret name followed by a colon or equals sign.
           bundle = re.sub(r'^\s*["\']?KLEBENSKRISE_SIGNING_BUNDLE["\']?\s*[:=]\s*', '', bundle, count=1)
+          # Mobile clipboard viewers may insert literal line breaks into Base64.
+          # Normalize only the keystore field, never the password or key bytes.
+          import unicodedata
+          bundle = re.sub(r'("keystore_base64"\s*:\s*")([^"]*)(")', lambda m: m[1] + "".join(c for c in m[2] if not c.isspace() and unicodedata.category(c) != "Cf") + m[3], bundle, count=1)
           try:
               credentials = json.loads(bundle)
               if isinstance(credentials, str):
@@ -62,7 +66,7 @@ jobs:
           encoded = credentials["keystore_base64"]
           if not isinstance(password, str) or not password or not isinstance(encoded, str):
               raise SystemExit("Signing JSON fields must be nonempty strings.")
-          encoded = "".join(encoded.split())
+          encoded = "".join(c for c in encoded if not c.isspace() and unicodedata.category(c) != "Cf")
           try:
               key = base64.b64decode(encoded, validate=True)
           except (ValueError, TypeError):
